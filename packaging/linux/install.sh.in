@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# curl -fsSL https://SERVER/path/install.sh | bash -s -- https://SERVER/path
+set -euo pipefail
+
+fail() { printf 'Installation stopped. %s\n' "$*" >&2; exit 1; }
+cleanup() {
+    [[ ${temp:-} != */EngineRenewed/.install.?????????? ]] || rm -rf -- "$temp"
+    [[ ${staging:-} != */EngineRenewed/build.?????????? ]] || rm -rf -- "$staging"
+}
+main() {
+    [[ $(uname -sm) == 'Linux x86_64' ]] || fail 'This release requires Linux on x86-64.'
+    [[ $# == 1 ]] || fail 'Provide the HTTPS URL of the download directory.'
+    local url=${1%/} archive=EngineRenewed-linux-x86_64.tar.gz
+    local expected='@SHA256@'
+    if [[ ! $url =~ ^https://[^/]+(/.*)?$ ]]; then
+        fail 'Use an HTTPS URL.'
+    fi
+    [[ ! "$url" =~ [[:space:]] && "$url" != *[?#]* ]] || fail 'Use a URL without spaces, query parameters or a fragment.'
+    local data=${XDG_DATA_HOME:-"$HOME/.local/share"}
+    local bin="$HOME/.local/bin" base="$data/EngineRenewed"
+    local menu="$data/applications/engine-renewed.desktop"
+    for path in "$HOME" "$data"; do
+        [[ "$path" == /* && ! "$path" =~ [[:cntrl:]] ]] || fail 'Use absolute paths for HOME and XDG_DATA_HOME.'
+    done
+    for cmd in curl tar sha256sum mktemp readlink; do
+        command -v "$cmd" >/dev/null || fail "Install $cmd and try again."
+    done
+    for pair in engine-renewed:start.sh engine-renewed-uninstall:uninstall.sh; do
+        local link="$bin/${pair%:*}"
+        if [[ -e "$link" || -L "$link" ]]; then
+            [[ -L "$link" && "$(readlink "$link")" == "$base/current/${pair#*:}" ]] || fail "$link already exists."
+        fi
+    done
+    if [[ -e "$menu" || -L "$menu" ]]; then
+        [[ ! -L "$menu" ]] && grep -Fxq 'X-EngineRenewed-Managed=true' "$menu" || fail "$menu already exists."
+    fi
+    if [[ -e "$base/current" || -L "$base/current" ]]; then
+        [[ -L "$base/current" && -f "$base/current/.engine-renewed" ]] || fail "$base/current already exists."
+    fi
+    umask 077
+    mkdir -p -- "$base" "$bin" "$data/applications"
+    temp=''
+    staging=''
+    trap cleanup EXIT
+    temp=$(mktemp -d "$base/.install.XXXXXXXXXX")
+    staging=$(mktemp -d "$base/build.XXXXXXXXXX")
+    echo '1/3  Downloading and verifying EngineRenewed 1.1.0…'
+    curl -q --fail --silent --show-error --retry 3 --proto '=https' --location "$url/$archive" -o "$temp/app.tgz"
+    (cd "$temp" && printf '%s  app.tgz\n' "$expected" | sha256sum -c --status -) || fail 'The download is damaged or belongs to a different release.'
+    tar -xzf "$temp/app.tgz" -C "$staging" --no-same-owner
+    printf '%s/Opal-35B-A3B-GQ.kryonix\n' "$url" > "$staging/model-url.txt"
+    echo '2/3  Installing Python and the inference server…'
+    local runtime="$staging/runtime/linux" py="$staging/.venv/bin/python"
+    local uv="$runtime/uv"
+    unset PYTHONHOME PYTHONPATH VIRTUAL_ENV
+    export UV_CACHE_DIR="$temp/uv" UV_PYTHON_INSTALL_DIR="$staging/python" UV_PYTHON_BIN_DIR="$temp/bin"
+    export UV_NO_CONFIG=1 UV_LINK_MODE=copy UV_NO_PROGRESS=1 PYTHONDONTWRITEBYTECODE=1
+    "$uv" venv --quiet --python 3.12 "$staging/.venv" </dev/null
+    "$uv" pip install --quiet --python "$py" --only-binary=:all: -r "$runtime/requirements.txt" </dev/null
+    local desktop=1
+    if ! "$uv" pip install --quiet --python "$py" --only-binary=:all: PySide6-Essentials==6.11.2 </dev/null; then
+        echo 'The optional desktop interface could not be installed. The terminal server is still available.' >&2
+        desktop=0
+    elif ! "$py" -I -c 'from PySide6 import QtWidgets, QtGui, QtCore' 2>"$temp/qt.log"; then
+        echo 'The desktop interface needs additional Qt libraries. Check OpenGL, libxkbcommon and libxcb-cursor.' >&2
+        echo 'You can still start the server from the terminal.' >&2
+        desktop=0
+    fi
+    mkdir -p -- "$base/userdata"
+    ln -s "$base/userdata" "$staging/userdata"
+    "$staging/start.sh" --help </dev/null >/dev/null || fail 'The inference server failed its startup check.'
+    "$staging/cpu/bin/renewed" --devices >/dev/null || fail 'The CPU engine could not start on this version of Linux.'
+    if command -v nvidia-smi >/dev/null && \
+       nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | grep -Ex '[[:space:]]*12\.0[[:space:]]*' >/dev/null; then
+        if "$runtime/bin/basalt" --version >/dev/null 2>&1; then
+            echo '     Blackwell detected. Setting up the CUDA libraries…'
+            if ! "$py" -I -c 'from ctypes import CDLL; CDLL("libcublas.so.13"); CDLL("libcublasLt.so.13")' 2>/dev/null; then
+                "$uv" pip install --quiet --python "$py" --only-binary=:all: -r "$runtime/requirements-cuda.txt" </dev/null || \
+                    echo 'CUDA installation failed. You can still use the CPU.' >&2
+            fi
+        else
+            echo 'This version of Linux cannot run the Blackwell build. Use the CPU or OpenCL.' >&2
+        fi
+    fi
+    echo '3/3  Creating shortcuts…'
+    "$py" -I - "$base/current" > "$temp/entry" <<'PY'
+import sys
+path = sys.argv[1]
+# Escape desktop-entry string values first, then Exec's own quoted fields.
+def escape(s):
+    return s.replace(chr(92), chr(92) * 2)
+cmd = ''.join((chr(92) if c in ('"', chr(92), chr(96), '$') else '') + c for c in path)
+print('[Desktop Entry]')
+print('Type=Application')
+print('Name=EngineRenewed')
+print('Comment=Start and manage the local Opal inference server')
+print('Exec="' + escape(cmd).replace('%', '%%') + '/start.sh"')
+print('Icon=' + escape(path) + '/app/icon.png')
+print('Terminal=false')
+print('Categories=Utility;')
+print('X-EngineRenewed-Managed=true')
+PY
+    local old=''
+    if [[ -L "$base/current" ]]; then old=$(readlink -f "$base/current"); fi
+    printf '%s\n' "$expected" > "$staging/.engine-renewed"
+    ln -s "$staging" "$temp/current"
+    mv -Tf -- "$temp/current" "$base/current"
+    staging=''
+    ln -sfnT "$base/current/start.sh" "$bin/engine-renewed"
+    ln -sfnT "$base/current/uninstall.sh" "$bin/engine-renewed-uninstall"
+    if [[ "$desktop" == 1 ]]; then
+        install -m 644 "$temp/entry" "$menu"
+    fi
+    local desk
+    desk=$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")
+    if [[ "$desktop" == 1 && -d "$desk" && "$desk" != "$HOME" ]]; then
+        local shortcut="$desk/EngineRenewed.desktop"
+        if [[ ! -L "$shortcut" ]] && { [[ ! -e "$shortcut" ]] || grep -Fxq 'X-EngineRenewed-Managed=true' "$shortcut"; }; then
+            install -m 755 "$temp/entry" "$shortcut" || echo 'Open EngineRenewed from the applications menu.'
+        fi
+    fi
+    if [[ "$old" == "$base"/build.?????????? && -f "$old/.engine-renewed" && ! -L "$old" ]]; then
+        if keep=$(find "$old" -iname '*.kryonix*' -print -quit) && [[ -z "$keep" ]]; then rm -rf -- "$old"; fi
+    fi
+    echo 'Installation complete.'
+    if [[ "$desktop" == 1 ]]; then
+        echo 'Open EngineRenewed from the applications menu to set up your local inference server.'
+    fi
+    printf 'For terminal mode, run %q --serve --model /path/to/Opal-35B-A3B-GQ.kryonix\n' "$bin/engine-renewed"
+    printf 'To uninstall, run %q\n' "$bin/engine-renewed-uninstall"
+}
+main "$@"
